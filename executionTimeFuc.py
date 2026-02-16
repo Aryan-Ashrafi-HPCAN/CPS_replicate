@@ -15,6 +15,9 @@ def executionTimeFuc(vm_update, DAG_id):
     currentJob = vm_update[position]
     job_ahead = vm_update[:position]
     job_lag = vm_update[position+1:]
+    
+    # Extract deadline (Index 3 in the standard job structure)
+    current_deadline = currentJob[3]
 
     # execMax
     if len(job_lag) == 0:
@@ -35,7 +38,16 @@ def executionTimeFuc(vm_update, DAG_id):
         exec_time_ahead = exec_time_currentJob
         for r in job_ahead:
             # MATLAB: ceil(reponseTime/job_ahead(i,2))*job_ahead(i,3)/resource;
+            # Safety Check: If reponseTime is already huge/infinite, abort calculation
+            if reponseTime > current_deadline:
+                 return float('inf')
+                 
             exec_time_ahead += math.ceil(reponseTime / r[1]) * (r[2] / resource)
+
+        # Divergence Check: If the new calculated time exceeds the deadline, 
+        # the task set is unschedulable. Return infinity to signal failure.
+        if exec_time_ahead > current_deadline:
+            return float('inf')
 
         if abs(exec_time_ahead - reponseTime) > 1e-3:
             reponseTime = exec_time_ahead
