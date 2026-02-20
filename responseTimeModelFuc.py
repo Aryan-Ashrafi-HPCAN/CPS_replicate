@@ -1,73 +1,80 @@
 # FileName: responseTimeModelFuc.py
+# Faithful replication of the original MATLAB responseTimeModelFuc.m
 
-# Global database to store DAG structures: {dag_id: {'n': num_tasks, 'edges': matrix}}
-# This will be populated by the main script.
 DAG_DB = {}
 
-def set_dag_structure(dag_id, num_tasks, edges_matrix):
-    """Stores the structure of a DAG to be used by the model function."""
+
+def set_dag_structure(dag_id, num_tasks, edges_matrix, edge_weights_matrix=None):
+    """Stores DAG structure for use by the model function."""
     DAG_DB[dag_id] = {
         'n': num_tasks,
-        'edges': edges_matrix
+        'edges': edges_matrix,
+        'edge_weights': edge_weights_matrix if edge_weights_matrix else [[0.0] * num_tasks for _ in range(num_tasks)]
     }
 
+
 def responseTimeModelFuc(exec_priority_array, DAG_id):
-    if len(exec_priority_array) == 0:
+    """
+    Faithful Python replication of the original MATLAB responseTimeModelFuc.m
+
+    The MATLAB code uses a multiplication trick on the DAG_edge matrix:
+    - DAG_edge starts as a binary adjacency matrix
+    - When task p finishes at finishTime, the entire row p is multiplied by finishTime
+    - This propagates finish times to all successors through the matrix
+    - max(DAG_edge(:, task)) gives the max predecessor finish time
+    - Response time = max(max(DAG_edge))
+    """
+    if not exec_priority_array:
         return 0.0
 
-    # Retrieve DAG structure from global DB
     if DAG_id not in DAG_DB:
-        # Fallback for legacy/testing if DAG_id is not in DB (e.g. for simple tests)
-        # Defaults to the hardcoded graph from previous version if needed, or raises error
-        # For this replication, we assume it's always set.
-        raise ValueError(f"DAG_id {DAG_id} structure not found in DAG_DB. Call set_dag_structure first.")
+        raise ValueError(f"DAG_id {DAG_id} not in DAG_DB. Call set_dag_structure first.")
 
     dag_struct = DAG_DB[DAG_id]
     n = dag_struct['n']
-    DAG_edge = dag_struct['edges']
+    edges = dag_struct['edges']
 
-    # Initialize feasible times
-    max_vm = 0
-    for r in exec_priority_array:
-        if int(r[-1]) > max_vm:
-            max_vm = int(r[-1])
-    
-    feasibleTime_vm = [0.0] * (max_vm + 1)
-    
-    # Track finish times of tasks within the DAG to handle dependencies
-    # Initialize with 0.0. Indices 0..n-1 used if priority is 1-based index
-    task_finish_times = [0.0] * (n + 1)
+    # Build DAG_edge as a float matrix (copy of binary edges)
+    DAG_edge = [[float(edges[i][j]) for j in range(n)] for i in range(n)]
 
-    # Sort tasks by priority (assuming input priority is effectively the execution order/ID)
-    exec_priority_array = sorted(exec_priority_array, key=lambda x: x[1])
+    # feasibleTime_vm: dict to handle sparse VM indices
+    feasibleTime_vm = {}
 
-    # DAG_edge is n x n matrix. DAG_edge[u][v] = 1 means u -> v
-    # Rows are predecessors, Cols are successors.
-    
-    final_makespan = 0.0
+    # Sort by priority (task_id) ascending — matches MATLAB sort
+    sorted_array = sorted(exec_priority_array, key=lambda x: x[1])
 
-    for i, row in enumerate(exec_priority_array, start=1):
-        exec_time, priority, vm_index = row
-        priority = int(priority)
-        vm_index = int(vm_index)
+    for idx, row in enumerate(sorted_array):
+        exec_time = row[0]
+        priority = int(row[1])  # 1-based task ID
+        vm_index = int(row[2])
 
-        # Find max finish time of all predecessors of 'priority' (current task)
-        # Predecessors 'p' are those where DAG_edge[p-1][priority-1] == 1
-        max_pred_finish = 0.0
-        for p in range(1, n + 1):
-            if DAG_edge[p-1][priority-1] == 1:
-                if task_finish_times[p] > max_pred_finish:
-                    max_pred_finish = task_finish_times[p]
+        # max(DAG_edge(:, priority)) — max of column (priority-1) in DAG_edge
+        max_pred = 0.0
+        for p in range(n):
+            if DAG_edge[p][priority - 1] > max_pred:
+                max_pred = DAG_edge[p][priority - 1]
 
-        # Start time is max of VM availability and Predecessors completion
-        start_time = max(feasibleTime_vm[vm_index], max_pred_finish)
-        finishTime_i = start_time + exec_time
+        # finishTime_i = max(feasibleTime_vm(vm_index), max(DAG_edge(:,priority))) + exec_time
+        vm_avail = feasibleTime_vm.get(vm_index, 0.0)
+        finishTime_i = max(vm_avail, max_pred) + exec_time
 
-        # Update state
+        # Update DAG_edge
+        if idx == len(sorted_array) - 1:
+            # Last task: DAG_edge(priority, end) = finishTime_i
+            DAG_edge[priority - 1][n - 1] = finishTime_i
+        else:
+            # DAG_edge(priority,:) = DAG_edge(priority,:) * finishTime_i
+            for j in range(n):
+                DAG_edge[priority - 1][j] = DAG_edge[priority - 1][j] * finishTime_i
+
+        # Update VM availability
         feasibleTime_vm[vm_index] = finishTime_i
-        task_finish_times[priority] = finishTime_i
-        
-        if finishTime_i > final_makespan:
-            final_makespan = finishTime_i
 
-    return final_makespan
+    # responseTime = max(max(DAG_edge))
+    response_time = 0.0
+    for i in range(n):
+        for j in range(n):
+            if DAG_edge[i][j] > response_time:
+                response_time = DAG_edge[i][j]
+
+    return response_time

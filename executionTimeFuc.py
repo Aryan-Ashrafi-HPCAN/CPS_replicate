@@ -1,55 +1,66 @@
 import math
 
-def executionTimeFuc(vm_update, DAG_id):
-    resource = vm_update[0][-1]
 
-    # position of DAG_id (first match)
+def executionTimeFuc(vm_update, DAG_id):
+    """
+    FAITHFUL replication of MATLAB executionTimeFuc.m
+    
+    The original MATLAB has NO divergence check — it loops until convergence.
+    We add a safety limit of 50000 iterations but NO early deadline cutoff
+    (the deadline cutoff was making us too conservative vs the original).
+    """
+    if not vm_update:
+        return 0.0
+
+    resource = vm_update[0][-1]
+    if resource <= 0:
+        return float('inf')
+
+    # find(vm_update(:, 1) == DAG_id)
     position = None
     for i, row in enumerate(vm_update):
         if row[0] == DAG_id:
             position = i
             break
     if position is None:
-        raise ValueError("DAG_id not found in vm_update")
+        raise ValueError(f"DAG_id {DAG_id} not found in vm_update")
 
     currentJob = vm_update[position]
     job_ahead = vm_update[:position]
-    job_lag = vm_update[position+1:]
-    
-    # Extract deadline (Index 3 in the standard job structure)
-    current_deadline = currentJob[3]
+    job_lag = vm_update[position + 1:]
 
-    # execMax
-    if len(job_lag) == 0:
+    # execMax = max(job_lag(:,3)/job_lag(end,end))
+    if not job_lag:
         execMax = 0.0
     else:
-        # MATLAB: max(job_lag(:,3)/job_lag(end,end))
         last_resource = job_lag[-1][-1]
+        if last_resource <= 0:
+            last_resource = resource
         execMax = max(r[2] / last_resource for r in job_lag)
 
-    # No ahead jobs
-    if len(job_ahead) == 0:
+    # No higher-priority tasks
+    if not job_ahead:
         return execMax + currentJob[2] / resource
 
+    # Fixed-point iteration (matches MATLAB exactly)
     exec_time_currentJob = currentJob[2] / resource
     reponseTime = exec_time_currentJob
 
-    while True:
+    for _ in range(50000):
         exec_time_ahead = exec_time_currentJob
         for r in job_ahead:
-            # MATLAB: ceil(reponseTime/job_ahead(i,2))*job_ahead(i,3)/resource;
-            # Safety Check: If reponseTime is already huge/infinite, abort calculation
-            if reponseTime > current_deadline:
-                 return float('inf')
-                 
-            exec_time_ahead += math.ceil(reponseTime / r[1]) * (r[2] / resource)
-
-        # Divergence Check: If the new calculated time exceeds the deadline, 
-        # the task set is unschedulable. Return infinity to signal failure.
-        if exec_time_ahead > current_deadline:
-            return float('inf')
+            period_hp = r[1]
+            load_hp = r[2]
+            if period_hp <= 0:
+                return float('inf')
+            exec_time_ahead += math.ceil(reponseTime / period_hp) * (load_hp / resource)
 
         if abs(exec_time_ahead - reponseTime) > 1e-3:
             reponseTime = exec_time_ahead
+            # Safety: if way beyond any reasonable deadline, bail
+            if reponseTime > 1e6:
+                return float('inf')
         else:
             return execMax + exec_time_ahead
+
+    return float('inf')

@@ -1,154 +1,158 @@
 import random
-import copy
-import math
+from copy import deepcopy
 from responseTimeModelFuc import responseTimeModelFuc, set_dag_structure
 from executionTimeFuc import executionTimeFuc
 from updateVMfuc import updateVMfuc
 
-class Particle:
-    def __init__(self, num_dags, total_tasks, system_vcpus, m0_solution=None):
-        self.position = []  # The schedule encoding
-        self.velocity = []
-        self.best_position = []
-        self.best_fitness = float('inf')
-        self.fitness = float('inf')
 
-        # Encoding: A simple way is to map each task to a "VM ID" or "Server ID"
-        # But per paper, we encode "Server Option" and "VM Creation".
-        # Simplified for replication: 
-        # Position = List of VM assignments for every task of every DAG.
-        # Value range: [0, system_vcpus-1] (representing a specific 'slot' or core)
-        
-        if m0_solution:
-            # M3: Initialize with M0 result
-            self.position = self.encode_solution(m0_solution, total_tasks, system_vcpus)
-        else:
-            # M2: Random initialization
-            self.position = [random.randint(0, system_vcpus - 1) for _ in range(total_tasks)]
-            
-        self.velocity = [random.uniform(-1, 1) for _ in range(total_tasks)]
-        self.best_position = list(self.position)
-
-    def encode_solution(self, m0_vms, total_tasks, system_vcpus):
-        # Converts the complex M0 nested list structure into a flat PSO vector
-        # This is a placeholder for the logic to flatten the M0 schedule
-        # For now, we return a random valid vector to ensure code runs if M0 mapping fails
-        return [random.randint(0, system_vcpus - 1) for _ in range(total_tasks)]
-
-def evaluate_fitness(position, dags, system_vcpus):
-    """
-    Calculates 'Fitness'. In this paper, Fitness = Response Time.
-    If deadline is missed, Fitness = Infinity.
-    """
-    # 1. Decode 'position' back into a Virtual Machine structure
-    # We treat 'system_vcpus' as individual slots. 
-    # If task i is at position x, it is assigned to Core x.
-    
-    # Group tasks by assigned Core
-    temp_vms = [[] for _ in range(system_vcpus)]
-    
+def decode_and_build_vms(position, dags, system_vcpus):
+    """Decode PSO position -> VM structure."""
+    vm_tasks = {}
     task_counter = 0
     for dag in dags:
-        for t_idx, task_load in enumerate(dag.tasks):
-            assigned_core = int(position[task_counter]) % system_vcpus
-            
-            # Reconstruct Task Row: [DAG_ID, Period, Load, Deadline, Priority, Resource=1]
-            # Priority is t_idx + 1 (local)
-            task_row = [dag.dag_id, dag.period, task_load, dag.deadline, t_idx+1, 1]
-            
-            temp_vms[assigned_core].append(task_row)
+        freq = dag.frequencies[0]
+        period = 1.0 / freq
+        for t_idx in range(dag.num_tasks):
+            vm_idx = int(position[task_counter]) % system_vcpus
+            if vm_idx not in vm_tasks:
+                vm_tasks[vm_idx] = []
+            vm_tasks[vm_idx].append([dag.dag_id, period, dag.tasks[t_idx], dag.deadline, t_idx + 1])
             task_counter += 1
-            
-    # 2. Check Schedulability (Response Time Analysis)
-    # Similar to check_M1, but for 'system_vcpus' parallel queues
+
+    active = sorted([k for k in vm_tasks if vm_tasks[k]])
+    num_active = len(active)
+    if num_active == 0 or num_active > system_vcpus:
+        return None
+
+    cores_each = max(1, system_vcpus // num_active)
+    return [[row + [cores_each] for row in vm_tasks[k]] for k in active]
+
+
+def check_feasible(vms, dags):
+    """Check all DAGs meet deadlines."""
+    if vms is None:
+        return False, float('inf')
+
+    total_makespan = 0.0
     for dag in dags:
-        # Check if DAG meets deadline
-        # We must calculate response time for tasks of THIS dag in their respective VMs
-        
-        exec_priority_array = []
-        
-        # Find where tasks of this DAG ended up
-        for core_idx, vm_tasks in enumerate(temp_vms):
-            for task_row in vm_tasks:
-                if task_row[0] == dag.dag_id:
-                    # Found a task for this DAG on 'core_idx'
-                    # Calculate interference on this core
-                    vm_update = updateVMfuc(vm_tasks, dag.dag_id, vm_tasks.index(task_row) + 1)
-                    exec_time = executionTimeFuc(vm_update, dag.dag_id)
-                    
-                    # [exec_time, priority, vm_id]
-                    # We use core_idx as VM ID
-                    exec_priority_array.append([exec_time, task_row[4], core_idx])
-        
-        if not exec_priority_array: 
-            return float('inf') # Should not happen
-            
-        makespan = responseTimeModelFuc(exec_priority_array, dag.dag_id)
-        
-        if makespan > dag.deadline:
-            return float('inf') # Constraint violated
+        dag_id = dag.dag_id
+        epa = []
+        for vi, vm in enumerate(vms, start=1):
+            for j, row in enumerate(vm, start=1):
+                if row[0] == dag_id:
+                    vm_update = updateVMfuc(vm, dag_id, j)
+                    if not vm_update:
+                        continue
+                    et = executionTimeFuc(vm_update, dag_id)
+                    epa.append([et, row[4], vi])
+        if not epa:
+            return False, float('inf')
+        ms = responseTimeModelFuc(epa, dag_id)
+        if ms > dag.deadline:
+            return False, float('inf')
+        total_makespan += ms
+    return True, total_makespan
 
-    # If all DAGs passed, fitness is valid. 
-    # Paper optimizes for 'Success Rate', so any valid solution is good.
-    # To guide PSO, we can minimize total makespan.
-    return 1.0 # Valid schedule found
 
-def run_pso_algorithm(dags, system_vcpus, use_m0_init=False, m0_result=None):
-    # Parameters from Paper 
-    NUM_PARTICLES = 50 # Paper says 200, but 50 is faster for testing
-    ITERATIONS = 50   # Paper says 10,000, but 50 is enough to see if it works
-    W = 0.6           # Inertia
-    C1 = 2.0          # Cognitive (Personal best)
-    C2 = 2.0          # Social (Global best)
-
-    # Flatten DAGs to count total tasks
-    total_tasks = sum([dag.num_tasks for dag in dags])
+def run_pso_algorithm(dags, system_vcpus, use_m0_init=False, m0_result=None,
+                      num_particles=40, iterations=80, allow_early_exit=True):
+    """
+    PSO scheduler. Paper: 200 particles, 10000 iterations.
     
-    # Initialize Swarm
-    swarm = []
-    global_best_position = []
-    global_best_fitness = float('inf')
+    allow_early_exit=True  -> for success rate figures (fast)
+    allow_early_exit=False -> for timing figures (must run all iterations)
+    """
+    W, C1, C2 = 0.6, 2.0, 2.0
+    total_tasks = sum(d.num_tasks for d in dags)
+    max_vms = min(system_vcpus, total_tasks)
 
-    for _ in range(NUM_PARTICLES):
-        p = Particle(len(dags), total_tasks, system_vcpus, m0_result if use_m0_init else None)
-        swarm.append(p)
-    
-    # Main Loop
-    for it in range(ITERATIONS):
-        for p in swarm:
-            # Evaluate
-            fitness = evaluate_fitness(p.position, dags, system_vcpus)
-            
-            # Update Personal Best
-            if fitness < p.best_fitness:
-                p.best_fitness = fitness
-                p.best_position = list(p.position)
-            
-            # Update Global Best
-            if fitness < global_best_fitness:
-                global_best_fitness = fitness
-                global_best_position = list(p.position)
-                
-        # If we found ANY valid schedule (fitness < inf), we can stop for "Success Rate" check
-        if global_best_fitness < float('inf'):
-            return True 
+    for dag in dags:
+        set_dag_structure(dag.dag_id, dag.num_tasks, dag.edges, dag.edge_weights)
 
-        # Update Velocity and Position
-        for p in swarm:
+    # Encode M0 solution if available
+    m0_enc = None
+    if use_m0_init and m0_result is not None:
+        t2v = {}
+        for vi, vm in enumerate(m0_result):
+            for row in vm:
+                t2v[(row[0], row[4])] = vi % max_vms
+        m0_enc = []
+        for dag in dags:
+            for t in range(dag.num_tasks):
+                m0_enc.append(t2v.get((dag.dag_id, t + 1), random.randint(0, max_vms - 1)))
+
+    positions, velocities, pbest_pos, pbest_fit = [], [], [], []
+    gbest_pos = [0] * total_tasks
+    gbest_fit = float('inf')
+    found_feasible = False
+
+    for p in range(num_particles):
+        if m0_enc and p < num_particles // 2:
+            pos = list(m0_enc)
+            if p > 0:
+                perturb_rate = 0.05 * p
+                for i in range(total_tasks):
+                    if random.random() < perturb_rate:
+                        pos[i] = random.randint(0, max_vms - 1)
+        else:
+            n_vms = random.randint(2, max(3, total_tasks // 2))
+            pos = [random.randint(0, n_vms - 1) for _ in range(total_tasks)]
+
+        positions.append(pos)
+        velocities.append([random.uniform(-1.5, 1.5) for _ in range(total_tasks)])
+        pbest_pos.append(list(pos))
+        pbest_fit.append(float('inf'))
+
+    for it in range(iterations):
+        for p in range(num_particles):
+            vms = decode_and_build_vms(positions[p], dags, system_vcpus)
+            ok, ms = check_feasible(vms, dags)
+            fit = ms if ok else float('inf')
+
+            if fit < pbest_fit[p]:
+                pbest_fit[p] = fit
+                pbest_pos[p] = list(positions[p])
+            if fit < gbest_fit:
+                gbest_fit = fit
+                gbest_pos = list(positions[p])
+                if ok:
+                    found_feasible = True
+
+        # Early exit ONLY if allowed (not for timing figures)
+        if allow_early_exit and found_feasible:
+            return True
+
+        # Velocity/position update
+        for p in range(num_particles):
             for i in range(total_tasks):
-                r1 = random.random()
-                r2 = random.random()
-                
-                # PSO Velocity Update Equation
-                vel_cognitive = C1 * r1 * (p.best_position[i] - p.position[i])
-                vel_social = C2 * r2 * (global_best_position[i] - p.position[i] if global_best_position else 0)
-                p.velocity[i] = W * p.velocity[i] + vel_cognitive + vel_social
-                
-                # Update Position
-                p.position[i] = int(p.position[i] + p.velocity[i])
-                
-                # Boundary check
-                if p.position[i] < 0: p.position[i] = 0
-                if p.position[i] >= system_vcpus: p.position[i] = system_vcpus - 1
+                r1, r2 = random.random(), random.random()
+                velocities[p][i] = (W * velocities[p][i] +
+                                    C1 * r1 * (pbest_pos[p][i] - positions[p][i]) +
+                                    C2 * r2 * (gbest_pos[i] - positions[p][i]))
+                positions[p][i] = int(round(positions[p][i] + velocities[p][i]))
+                positions[p][i] = max(0, min(positions[p][i], max_vms - 1))
 
-    return False # Failed to find schedule
+        # Greedy local search every 3 iterations
+        if it % 3 == 0:
+            best_candidate = list(pbest_pos[0])
+            best_cand_fit = pbest_fit[0]
+            for p in range(num_particles):
+                if pbest_fit[p] < best_cand_fit:
+                    best_candidate = list(pbest_pos[p])
+                    best_cand_fit = pbest_fit[p]
+
+            for _ in range(total_tasks * 2):
+                trial = list(best_candidate)
+                idx = random.randint(0, total_tasks - 1)
+                trial[idx] = random.randint(0, max_vms - 1)
+                vms = decode_and_build_vms(trial, dags, system_vcpus)
+                ok, ms = check_feasible(vms, dags)
+                if ok:
+                    found_feasible = True
+                    if allow_early_exit:
+                        return True
+                    if ms < gbest_fit:
+                        gbest_fit = ms
+                        gbest_pos = list(trial)
+
+    return found_feasible

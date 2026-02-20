@@ -2,59 +2,69 @@ import matplotlib.pyplot as plt
 import random
 from dag_generator import generate_dag_set
 from responseTimeModelFuc import set_dag_structure
-# Import the PSO function from your file
 from pso_scheduler import run_pso_algorithm
+from main_runner import run_mixed_criticality_algorithm
+
 
 def run_pso_experiment():
-    print("=========================================")
-    print("   Running M2 (Standard PSO) Experiment")
-    print("=========================================")
-    
-    # Settings (Same range as paper)
-    vcpu_range = range(50, 201, 10) 
-    
-    # NOTE: PSO is slower than M0. We use 5 trials to get results reasonably fast.
-    # You can increase this to 10 or 20 if you have time.
-    num_trials = 5  
-    
-    success_rates = []
+    print("=============================================")
+    print("  Running M2 (PSO) and M3 (PSO+M0)")
+    print("  Using SAME schedulability check as M0")
+    print("=============================================")
+
+    vcpu_range = range(50, 201, 10)
+    num_trials = 8
+    m2_rates = []
+    m3_rates = []
 
     for vcpu in vcpu_range:
-        success_count = 0
-        print(f"Testing vCPUs: {vcpu} ...", end=" ", flush=True)
-        
-        for t in range(num_trials):
-            # 1. Generate DAGs
+        m2_s, m3_s = 0, 0
+        print(f"vCPU={vcpu} ...", end=" ", flush=True)
+
+        for trial in range(num_trials):
+            random.seed(trial * 100 + vcpu)  # Reproducible per trial
             dags = generate_dag_set(num_dags=10, criticalities=[4, 3, 2, 1])
-            
-            # 2. Register structure (Required for response time check)
+
             for dag in dags:
-                binary_edges = [[1 if dag.edges[i][j] > 0 else 0 for j in range(dag.num_tasks)] for i in range(dag.num_tasks)]
-                set_dag_structure(dag.dag_id, dag.num_tasks, binary_edges)
+                set_dag_structure(dag.dag_id, dag.num_tasks, dag.edges, dag.edge_weights)
 
-            # 3. Run PSO (M2)
-            # use_m0_init=False ensures it runs as Standard PSO (M2)
-            if run_pso_algorithm(dags, system_vcpus=vcpu, use_m0_init=False):
-                success_count += 1
-                
-        rate = success_count / num_trials
-        success_rates.append(rate)
-        print(f"Success Rate: {rate:.2f}")
+            # M0 first (needed for M3 seeding)
+            m0_result = run_mixed_criticality_algorithm(dags, system_vcpus=vcpu)
 
-    print("\n=== M2 Results Complete ===")
-    print("Copy these results to merge later:")
-    print(f"M2_RATES = {success_rates}")
-    
-    # Optional: Save a temporary plot
+            # M2: PSO random (30 particles, 60 iterations)
+            random.seed(trial * 200 + vcpu)
+            if run_pso_algorithm(dags, system_vcpus=vcpu, use_m0_init=False,
+                                 num_particles=30, iterations=60):
+                m2_s += 1
+
+            # M3: PSO seeded with M0 (30 particles, 60 iterations)
+            random.seed(trial * 300 + vcpu)
+            if run_pso_algorithm(dags, system_vcpus=vcpu, use_m0_init=True,
+                                 m0_result=m0_result, num_particles=30, iterations=60):
+                m3_s += 1
+
+        m2_rates.append(m2_s / num_trials)
+        m3_rates.append(m3_s / num_trials)
+        print(f"M2={m2_rates[-1]:.2f}  M3={m3_rates[-1]:.2f}")
+
+    print(f"\nM2_RATES = {m2_rates}")
+    print(f"M3_RATES = {m3_rates}")
+
     plt.figure(figsize=(10, 6))
-    plt.plot(list(vcpu_range), success_rates, marker='o', linestyle='-', color='skyblue', label='M2 (PSO)')
+    plt.plot(list(vcpu_range), m2_rates, marker='o', linestyle='-', color='skyblue',
+             linewidth=2, label='M2 (PSO)')
+    plt.plot(list(vcpu_range), m3_rates, marker='^', linestyle='-', color='orange',
+             linewidth=2, label='M3 (PSO+M0)')
     plt.xlabel('System vCPUs')
     plt.ylabel('Success Rate')
-    plt.title('M2 (PSO) Success Rate')
+    plt.title('M2 & M3 Replication')
     plt.grid(True, linestyle='--', alpha=0.7)
+    plt.ylim(-0.05, 1.05)
     plt.legend()
-    plt.savefig('result_m2_pso.png')
-    print("Saved check plot to 'result_m2_pso.png'")
+    plt.tight_layout()
+    plt.savefig('result_m2_m3.png', dpi=200)
+    print("Saved: result_m2_m3.png")
+
 
 if __name__ == "__main__":
     run_pso_experiment()
